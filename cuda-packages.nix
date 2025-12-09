@@ -14,10 +14,6 @@
 }@args:
 
 let
-  ##########################################################
-  # STEP 1: Initialize release-lib
-  ##########################################################
-
   lib = import "${nixpkgs}/lib";
   mkReleaseLib = import "${nixpkgs}/pkgs/top-level/release-lib.nix";
 
@@ -50,108 +46,59 @@ let
     // lib.intersectAttrs (lib.functionArgs mkReleaseLib) args
   );
 
-  ##########################################################
-  # STEP 2: Compute the set of attrpaths in nixpkgs that are affected by switching cudaSupport from
-  # `false` to `true`
-  ##########################################################
-
-  ci = import "${nixpkgs}/ci" {
-    system = currentSystem;
-    inherit nixpkgs;
-  };
-
-  # TODO: optimize the value of chunkSize for the hydra machine
-  evalCudaSupportFalse =
-    (ci.eval {
-      extraNixpkgsConfig = nixpkgsConfig // {
-        cudaSupport = false;
+  release-libNoCUDA = mkReleaseLib (
+    {
+      inherit supportedSystems;
+      nixpkgsArgs = nixpkgsArgs // {
+        config = nixpkgsArgs.config // {
+          cudaSupport = false;
+        };
       };
-    }).baseline
-      { evalSystems = supportedSystems; };
+      system = currentSystem;
+    }
+    // lib.intersectAttrs (lib.functionArgs mkReleaseLib) args
+  );
 
-  evalComparison =
-    (ci.eval {
-      extraNixpkgsConfig = nixpkgsConfig;
-    }).full
-      {
-        baseline = evalCudaSupportFalse;
-        evalSystems = supportedSystems;
-      };
+  # Keep hot path free of unnecessary lookups
+  inherit (lib)
+    getAttrFromPath
+    isDerivation
+    mapAttrs
+    ;
 
-  inherit (lib.importJSON "${evalComparison}/changed-paths.json") rebuildsByPlatform;
+  inherit (release-lib)
+    getPlatforms
+    hydraJob'
+    forMatchingSystems
+    pkgsFor
+    ;
 
-  ##########################################################
-  # STEP 3: Build the jobset that will be consumed by Hydra
-  ##########################################################
+  pkgsNoCudaFor = release-libNoCUDA.pkgsFor;
 
-  # First, we need to map
-  #
-  # rebuildsByPlatform = {
-  #   "x86_64-linux" = [
-  #     "python3Packages.torch"
-  #     "python3Packages.foo"
-  #     "cool"
-  #   ];
-  #   "aarch64-linux" = [
-  #     "python3Packages.torch"
-  #     "python3Packages.bar"
-  #     "cool"
-  #   ];
-  # }
-  #
-  # to:
-  #
-  # allPackagePlatforms = {
-  #   python3Packages.torch = [ "x86_64-linux" "aarch64-linux" ];
-  #   python3Packages.foo = [ "x86_64-linux" ];
-  #   python3Packages.bar = [ "aarch64-linux" ];
-  #   cool = [ "x86_64-linux" "aarch64-linux" ];
-  # }
-  #
-  # thanks to some nix magic by @MattSturgeon (thanks!)
-
-  toEntries =
-    x:
-    lib.pipe x [
-      (lib.mapAttrs (
-        system:
-        map (pathStr: {
-          inherit system;
-          path = lib.splitString "." pathStr;
-        })
-      ))
-      lib.attrValues
-      lib.concatLists
-    ];
-
-  groupEntries =
-    entries:
-    lib.pipe entries [
-      (lib.groupBy (entry: lib.head entry.path))
-      (lib.mapAttrs (_: map (entry: entry // { path = lib.tail entry.path; })))
-    ];
-
-  entriesToAttrSet =
-    entries:
-    lib.mapAttrs (
-      _: entries:
-      let
-        byLeaf = lib.partition (entry: entry.path == [ ]) entries;
-      in
-      if byLeaf.wrong == [ ] then
-        # leaf node
-        lib.catAttrs "system" entries
-      else if byLeaf.right == [ ] then
-        # recursive
-        entriesToAttrSet entries
+  # Like release-lib.recursiveMapPackages, but remember the path
+  recursiveMapPackages' =
+    path: f:
+    mapAttrs (
+      name: value:
+      if isDerivation value then
+        f (path ++ [ name ]) value
+      else if value.recurseForDerivations or false || value.recurseForRelease or false then
+        recursiveMapPackages' (path ++ [ name ]) f value
       else
-        throw "Conflicting attr paths:${lib.concatMapStrings (entry: "\n- ${entry.path}") entries}"
-    ) (groupEntries entries);
+        [ ]
+    );
 
-  allPackagePlatforms = entriesToAttrSet (toEntries rebuildsByPlatform);
-
-  # Explicitly specified platforms take precedence over the platforms
-  # automatically inferred in autoPackagePlatforms
-  jobs = release-lib.mapTestOn allPackagePlatforms;
+  jobs = recursiveMapPackages' [ ] (
+    path: pkg:
+    forMatchingSystems (getPlatforms pkg) (
+      system:
+      let
+        pkgCuda = getAttrFromPath path (pkgsFor system);
+        pkgNoCuda = getAttrFromPath path (pkgsNoCudaFor system);
+        pkg = if pkgNoCuda.drvPath == pkgCuda.drvPath then null else pkgCuda;
+      in
+      hydraJob' pkg
+    )
+  ) (pkgsFor currentSystem);
 in
 jobs
